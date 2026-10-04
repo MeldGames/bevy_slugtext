@@ -1,6 +1,7 @@
 pub mod component;
 pub mod slug;
 pub mod systems;
+pub mod ui;
 
 use bevy::asset::embedded_asset;
 use bevy::prelude::*;
@@ -24,4 +25,5 @@ pub mod prelude {
     pub use super::SlugTextPlugin;
     pub use super::component::TextMaterial;
     pub use super::component::TextMesh;
+    pub use super::ui::{SlugUiPlugin, SlugUiSettings, SlugUiText};
 }
