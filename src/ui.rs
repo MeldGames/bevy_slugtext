@@ -63,7 +63,7 @@ pub struct SlugUiPlugin;
 
 impl Plugin for SlugUiPlugin {
     fn build(&self, app: &mut App) {
-        embedded_asset!(app, "shaders/SlugUi.wgsl");
+        embedded_asset!(app, "shaders/SlugUi.wesl");
 
         app.init_resource::<SlugGlyphStore>()
             .init_resource::<SlugUiSettings>()
@@ -354,7 +354,7 @@ fn resolve_slug_glyphs(
                 // Bevy places the bitmap's center: back to the origin.
                 pen: g.position - info.rect.size() / 2.0 - info.offset,
                 scale: f32::from_bits(key.font_size_bits) / stored.units_per_em,
-                section: g.section_index,
+                section: g.section_index as usize,
                 stored,
             });
         }
@@ -396,6 +396,40 @@ struct ExtractedSlugTexts {
     texts: Vec<ExtractedSlugText>,
     glyphs: Vec<ExtractedSlugGlyph>,
     images: Option<(AssetId<Image>, AssetId<Image>)>,
+    /// Each text's place in `texts`, by its main-world entity: a phase item
+    /// carries its entities but no index of ours.
+    by_main: HashMap<MainEntity, usize>,
+}
+
+/// The clip as one world-space rect, for clipping glyph quads: `None` when it
+/// hides the whole node, `Some(None)` when nothing clips. Bevy keeps each
+/// clip in its clipping node's own space; a clipping node that is turned is
+/// left out, as a turned text is drawn whole.
+fn world_clip(clip: Option<&CalculatedClip>) -> Option<Option<Rect>> {
+    let Some(clip) = clip else {
+        return Some(None);
+    };
+    let rects = clip.rects()?;
+    let mut world: Option<Rect> = None;
+    for clip_rect in rects {
+        let to_world = clip_rect.world_to_clip_local.inverse();
+        if to_world.matrix2.x_axis.y != 0.0 || to_world.matrix2.y_axis.x != 0.0 {
+            continue;
+        }
+        // Axis by axis: a side Bevy does not clip is infinite, and the full
+        // affine would multiply that infinity by the zero off-diagonal into
+        // NaN.
+        let scale = Vec2::new(to_world.matrix2.x_axis.x, to_world.matrix2.y_axis.y);
+        let rect = Rect::from_corners(
+            clip_rect.rect.min * scale + to_world.translation,
+            clip_rect.rect.max * scale + to_world.translation,
+        );
+        world = Some(match world {
+            Some(world) => world.intersect(rect),
+            None => rect,
+        });
+    }
+    Some(world)
 }
 
 #[allow(clippy::type_complexity)]
@@ -425,6 +459,7 @@ fn extract_slug_texts(
 ) {
     extracted.texts.clear();
     extracted.glyphs.clear();
+    extracted.by_main.clear();
     extracted.images = Some((store.curve_image.id(), store.band_image.id()));
     if !settings.enabled {
         return;
@@ -441,6 +476,9 @@ fn extract_slug_texts(
             continue;
         }
         let Some(extracted_camera_entity) = camera_mapper.map(camera) else {
+            continue;
+        };
+        let Some(clip) = world_clip(clip) else {
             continue;
         };
 
@@ -464,24 +502,36 @@ fn extract_slug_texts(
             continue;
         }
 
+        let index = extracted.texts.len();
+        extracted.by_main.insert(entity.into(), index);
         extracted.texts.push(ExtractedSlugText {
             stack_index: stack_index.0,
             transform: Affine2::from(*transform)
                 * Affine2::from_translation(uinode.content_box().min),
-            clip: clip.map(|clip| clip.clip),
+            clip,
             extracted_camera_entity,
             main_entity: entity.into(),
-            render_entity: commands.spawn(TemporaryRenderEntity).id(),
+            render_entity: commands.spawn(TemporaryRenderEntity::default()).id(),
             glyphs: start..end,
         });
     }
 
     // Bevy has already extracted the same texts from its atlas: drop those.
-    if !taken.is_empty() {
-        extracted_uinodes.uinodes.retain(|node| {
-            !(matches!(node.item, ExtractedUiItem::Glyphs { .. })
-                && taken.contains(&node.main_entity.id()))
-        });
+    // Its nodes are kept from frame to frame and extracted again only when
+    // they change, so a text's glyphs are found here once per change, and
+    // the text is marked changed so Bevy's batches are made again without
+    // them.
+    let ExtractedUiNodes { uinodes, changed } = &mut *extracted_uinodes;
+    for &entity in taken.iter() {
+        let main_entity = MainEntity::from(entity);
+        let Some((_, nodes)) = uinodes.get_mut(&main_entity) else {
+            continue;
+        };
+        let before = nodes.len();
+        nodes.retain(|_, node| !matches!(node.item, ExtractedUiItem::Glyphs { .. }));
+        if nodes.len() != before {
+            changed.insert(main_entity);
+        }
     }
 }
 
@@ -552,7 +602,7 @@ fn init_slug_ui_pipeline(mut commands: Commands, asset_server: Res<AssetServer>)
     commands.insert_resource(SlugUiPipeline {
         view_layout,
         glyph_layout,
-        shader: load_embedded_asset!(asset_server.as_ref(), "shaders/SlugUi.wgsl"),
+        shader: load_embedded_asset!(asset_server.as_ref(), "shaders/SlugUi.wesl"),
     });
 }
 
@@ -609,7 +659,7 @@ fn queue_slug_texts(
     draw_functions: Res<DrawFunctions<TransparentUi>>,
 ) {
     let draw_function = draw_functions.read().id::<DrawSlugUi>();
-    for (index, text) in extracted.texts.iter().enumerate() {
+    for text in &extracted.texts {
         let Ok(default_camera_view) = render_views.get_mut(text.extracted_camera_entity) else {
             continue;
         };
@@ -632,7 +682,6 @@ fn queue_slug_texts(
             sort_key: FloatOrd(text.stack_index as f32 + stack_z_offsets::TEXT),
             batch_range: 0..0,
             extra_index: PhaseItemExtraIndex::None,
-            index,
             indexed: true,
         });
     }
@@ -736,8 +785,11 @@ fn prepare_slug_texts(
         let mut open: Option<usize> = None;
         for item_index in 0..ui_phase.items.len() {
             let item = &ui_phase.items[item_index];
-            let Some(text) =
-                extracted.texts.get(item.index).filter(|t| item.entity() == t.render_entity)
+            let Some(text) = extracted
+                .by_main
+                .get(&item.main_entity())
+                .map(|&index| &extracted.texts[index])
+                .filter(|t| item.entity() == t.render_entity)
             else {
                 open = None;
                 continue;

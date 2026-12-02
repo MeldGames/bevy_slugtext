@@ -1,4 +1,6 @@
-#import bevy_render::view::View
+// ===================================================
+// Reference pixel shader for the Slug algorithm ported to WGSL
+// ===================================================
 
 const kLogBandTextureWidth: u32 = 12u;
 
@@ -55,9 +57,10 @@ fn CalcBandLoc(glyphLoc: vec2<i32>, offset: u32) -> vec2<i32> {
     return bandLoc;
 }
 
-@group(0) @binding(0) var<uniform> view: View;
-@group(1) @binding(0) var curveTexture: texture_2d<f32>;
-@group(1) @binding(1) var bandTexture: texture_2d<u32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var curveTexture: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var bandTexture: texture_2d<u32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(102) var<uniform> color: vec4<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(103) var<uniform> bg_color: vec4<f32>;
 
 fn SlugRender(curveData: texture_2d<f32>, bandData: texture_2d<u32>, renderCoord: vec2<f32>, bandTransform: vec4<f32>, glyphData: vec4<i32>) -> f32 {
     let emsPerPixel = fwidth(renderCoord);
@@ -120,36 +123,15 @@ fn SlugRender(curveData: texture_2d<f32>, bandData: texture_2d<u32>, renderCoord
     return coverage;
 }
 
-struct UiVertexOutput {
+struct VertexStruct {
     @builtin(position) position: vec4<f32>,
-    @location(0) em: vec2<f32>,
-    @location(1) color: vec4<f32>,
-    @location(2) @interpolate(flat) banding: vec4<f32>,
-    @location(3) @interpolate(flat) glyph: vec4<i32>,
+    @location(2) texcoord: vec2<f32>,
+    @location(3) @interpolate(flat) banding: vec4<f32>,
+    @location(4) @interpolate(flat) glyph: vec4<i32>,
 };
 
-// The quad arrives already dilated and clipped, in physical pixels: a UI
-// glyph's scale is known on the CPU, so the reference vertex shader's
-// per-vertex dilation is not needed.
-@vertex
-fn vertex(
-    @location(0) position: vec2<f32>,
-    @location(1) em: vec2<f32>,
-    @location(2) color: vec4<f32>,
-    @location(3) banding: vec4<f32>,
-    @location(4) glyph: vec4<u32>,
-) -> UiVertexOutput {
-    var out: UiVertexOutput;
-    out.position = view.clip_from_world * vec4<f32>(position, 0.0, 1.0);
-    out.em = em;
-    out.color = color;
-    out.banding = banding;
-    out.glyph = vec4<i32>(glyph);
-    return out;
-}
-
 @fragment
-fn fragment(in: UiVertexOutput) -> @location(0) vec4<f32> {
-    let coverage = SlugRender(curveTexture, bandTexture, in.em, in.banding, in.glyph);
-    return vec4<f32>(in.color.rgb, in.color.a * saturate(coverage));
+fn main(vresult: VertexStruct) -> @location(0) vec4<f32> {
+    let coverage = SlugRender(curveTexture, bandTexture, vresult.texcoord, vresult.banding, vresult.glyph);
+    return mix(bg_color, color, coverage);
 }
